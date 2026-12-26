@@ -1,0 +1,5 @@
+pynput
+mss
+onnxruntime
+numpy
+pillow
