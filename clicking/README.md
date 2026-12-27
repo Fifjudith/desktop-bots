@@ -11,11 +11,13 @@ py next_clicker.py
 
 ## Use it
 
-1. Press **Pick** and click the button while it is in its normal colour.
+1. Press **Pick**, then move your mouse over the video so its controls show. After 4 seconds the screen freezes; click the button on the frozen picture while it is in its normal colour.
 2. Choose when to click, then press **Start** and play the video.
 3. If no new sound plays for the time you set, a pop-up asks whether to continue. With no answer, it carries on by itself.
 
-Pausing a video counts as silence, so press Stop before a long break. If the button only shows when you hover over it, untick **Click only when the button is showing**.
+Pausing a video counts as silence, so press Stop before a long break.
+
+If the button hides with the video controls, Pick notices and ticks **Button hides with the video controls**. The app then moves the mouse over the video to bring the button back before each click.
 
 To stop, press **Stop** or push the mouse into the top-left corner of the screen.
 

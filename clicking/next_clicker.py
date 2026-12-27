@@ -31,6 +31,8 @@ from pynput.mouse import Button, Controller
 
 LOOK_SIZE = (44, 22)   # area around the picked spot used to recognise the button
 TICK_MS = 1000
+PICK_SECONDS = 4       # time to point at the video before the picture is taken
+HIDE_SECONDS = 4       # video controls have gone by now if the mouse has left
 
 
 SOUND_LEVEL = 0.00002  # anything louder counts as sound; a finished video is at zero
@@ -117,6 +119,7 @@ class NextClicker:
         self.mouse = Controller()
         self.screen = mss.MSS() if hasattr(mss, "MSS") else mss.mss()
         self.point = None      # where to click
+        self.picking = False
         self.look = None       # what the button looks like there
         self.running = False
         self.job = None
@@ -162,9 +165,9 @@ class NextClicker:
         self.relabel()
         self.status.set("Pick the button to begin.")
 
-        self.only_visible = tk.BooleanVar(value=True)
-        ttk.Checkbutton(f, text="Click only when the button is showing",
-                        variable=self.only_visible).grid(
+        self.hides = tk.BooleanVar(value=False)
+        ttk.Checkbutton(f, text="Button hides with the video controls (set by Pick)",
+                        variable=self.hides).grid(
             row=7, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
         self.button.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(10, 6))
@@ -181,53 +184,101 @@ class NextClicker:
             else "Tell me if it's missing for (minutes)")
 
     # ---------- picking the button ----------
-    def pick(self):
-        """Dim the screen; the next click marks the button and never reaches the page."""
-        self.stop("Stopped.")
+    def pick(self, left=PICK_SECONDS):
+        """Count down so you can bring up the video controls, then freeze the screen."""
+        if left == PICK_SECONDS:
+            self.stop("")
+            if self.picking:
+                return
+            self.picking = True
+        if left > 0:
+            self.status.set("Move your mouse over the video so its controls show, and keep "
+                            "moving it. Freezing the screen in %d..." % left)
+            self.root.after(1000, lambda: self.pick(left - 1))
+        else:
+            self.root.withdraw()
+            self.root.after(300, self.choose)
+
+    def choose(self):
+        """Show a still picture of the screen. The click on it never reaches the page."""
         r = self.root
-        away = (r.winfo_rootx() + r.winfo_width() // 2, r.winfo_rooty() + r.winfo_height() // 2)
-        r.withdraw()
+        try:
+            shot = self.screen.grab(self.screen.monitors[0])
+        except Exception as e:
+            self.picking = False
+            r.deiconify()
+            self.status.set("Can't read the screen: %s" % e)
+            return
         area = self.screen.monitors[0]
         o = tk.Toplevel(r)
         o.overrideredirect(True)
         o.geometry("%dx%d+%d+%d" % (area["width"], area["height"], area["left"], area["top"]))
         o.attributes("-topmost", True)
-        try:
-            o.attributes("-alpha", 0.25)
-        except tk.TclError:
-            pass
-        o.configure(bg="black", cursor="crosshair")
+        c = tk.Canvas(o, highlightthickness=0, cursor="crosshair")
+        c.pack(fill="both", expand=True)
+        o.picture = tk.PhotoImage(
+            data=b"P6 %d %d 255\n" % (shot.width, shot.height) + shot.rgb, format="ppm")
+        c.create_image(0, 0, image=o.picture, anchor="nw")
+        text = c.create_text(-area["left"] + r.winfo_screenwidth() // 2, -area["top"] + 24, fill="white",
+                             text="The screen is frozen. Click the button you want.  Esc = cancel")
+        x1, y1, x2, y2 = c.bbox(text)
+        c.create_rectangle(x1 - 14, y1 - 8, x2 + 14, y2 + 8, fill="black", outline="white")
+        c.tag_raise(text)
 
         def cancel(event=None):
             o.destroy()
+            self.picking = False
             r.deiconify()
+            self.status.set("Cancelled.")
 
         def chosen(event):
             point = (event.x_root, event.y_root)
+            left, top = self.corner(point)
+            wide, rgb = shot.width * 3, shot.rgb
+            start = (left - area["left"]) * 3
+            frozen = b"".join(bytes(rgb[y * wide + start:y * wide + start + LOOK_SIZE[0] * 3])
+                              for y in range(top - area["top"], top - area["top"] + LOOK_SIZE[1]))
             o.destroy()
-            # Move the mouse off the button first, so its hover colour isn't remembered.
-            self.mouse.position = away
-            r.after(700, lambda: self.remember(point))
+            r.deiconify()
+            r.update()
+            # Take the mouse off the video, then see whether the button goes away.
+            self.mouse.position = (r.winfo_rootx() + r.winfo_width() // 2,
+                                   r.winfo_rooty() + r.winfo_height() // 2)
+            self.status.set("Checking whether the button hides. Leave the mouse here...")
+            r.after(HIDE_SECONDS * 1000, lambda: self.remember(point, frozen))
 
         o.bind("<ButtonRelease-1>", chosen)
         o.bind("<Escape>", cancel)
         o.focus_force()
 
-    def remember(self, point):
+    def remember(self, point, frozen):
+        self.picking = False
         try:
             self.look = self.grab(point)
-            self.point = point
-            self.status.set("Button saved. Press Start.")
         except Exception as e:
             self.status.set("Can't read the screen: %s" % e)
-        self.root.deiconify()
+            return
+        self.point = point
+        self.hides.set(not looks_same(self.look, frozen))
+        if self.covers(point):
+            self.status.set("This window is covering the button. Move it, then Pick again.")
+        elif self.hides.get():
+            self.status.set("Button saved. It hides, so I'll move the mouse over the video to "
+                            "bring it back before each click. Press Start.")
+        else:
+            self.status.set("Button saved. Press Start.")
 
     # ---------- looking at the screen ----------
-    def grab(self, point):
+    def corner(self, point):
+        """Top-left corner of the small area around a point, kept on the screen."""
         a = self.screen.monitors[0]
         w, h = LOOK_SIZE
-        left = min(max(point[0] - w // 2, a["left"]), a["left"] + a["width"] - w)
-        top = min(max(point[1] - h // 2, a["top"]), a["top"] + a["height"] - h)
+        return (min(max(point[0] - w // 2, a["left"]), a["left"] + a["width"] - w),
+                min(max(point[1] - h // 2, a["top"]), a["top"] + a["height"] - h))
+
+    def grab(self, point):
+        w, h = LOOK_SIZE
+        left, top = self.corner(point)
         return bytes(self.screen.grab({"left": left, "top": top, "width": w, "height": h}).rgb)
 
     def covers(self, point):
@@ -245,6 +296,9 @@ class NextClicker:
 
     def start(self, heard=False, clicks=0):
         self.close_alert()
+        if self.picking:
+            self.status.set("Finish picking the button first.")
+            return
         if not self.point:
             self.status.set("Pick the button first.")
             return
@@ -335,7 +389,7 @@ class NextClicker:
         self.last_mouse = pos
 
         # A resting mouse would show the button's hover colour, so move it off.
-        if (not using_mouse and abs(pos[0] - self.point[0]) < 60
+        if (not self.hides.get() and not using_mouse and abs(pos[0] - self.point[0]) < 60
                 and abs(pos[1] - self.point[1]) < 40):
             self.mouse.position = (pos[0], pos[1] + (90 if self.point[1] < 200 else -90))
             self.last_mouse = self.mouse.position
@@ -360,7 +414,7 @@ class NextClicker:
                 return
 
         covered = window_at(self.point) != self.window
-        showing = not covered and (not self.only_visible.get()
+        showing = not covered and (self.hides.get()
                                    or looks_same(self.grab(self.point), self.look))
         if showing:
             self.last_seen = now
@@ -383,8 +437,11 @@ class NextClicker:
         self.status.set("%s Clicks so far: %d." % (state, self.clicks))
 
     def click(self, back_to):
-        self.mouse.position = (self.point[0] - 6, self.point[1])
-        time.sleep(0.4)   # gives video controls that only show on hover time to appear
+        # Glide in over the video, because hidden controls only come back when the mouse moves.
+        x, y = self.point
+        for dx, dy in ((0, -90), (12, -60), (0, -30), (-6, 0)):
+            self.mouse.position = (x + dx, y + dy)
+            time.sleep(0.15)
         self.mouse.position = self.point
         time.sleep(0.05)
         self.mouse.click(Button.left)
